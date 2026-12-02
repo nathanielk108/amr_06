@@ -8,7 +8,6 @@
 
 #include <chrono>
 #include <algorithm>
-#include <deque>
 
 using namespace std::chrono_literals;
 
@@ -99,10 +98,24 @@ private:
             // --------------------------- //
             //    Your logic goes here     //
 
+            if (!_vel_cmd_active || state == COMPLETE) {
+                clear_samples();
+                return;
+            }
 
-            // Example: Setting proportional and derivative gains
-            _pitch_Kp = 0.0;
-            _pitch_Kd = 0.0;
+            if (gyro_samples.size() < 10 || accel_samples.size() < 10) {
+                RCLCPP_WARN(this->get_logger(), "Insufficient IMU data");
+                clear_samples();
+                return;
+            }
+
+            tracking_error = calculate_tracking_error();
+            gyro_variance = calculate_gyro_variance();
+            total_error = calculate_tracking_error();
+
+            bool gains_changed = update_gains();
+
+            clear_samples();
 
             // ---------------------------  //
 
@@ -175,7 +188,7 @@ private:
 
         mean = sum / gyro_samples.size();
         for (const auto &sample : gyro_samples) {
-            double diff = sample - mea;
+            double diff = sample - mean;
             varsum += diff*diff;
         }
         variance = varsum/gyro_samples.size();
@@ -215,6 +228,115 @@ private:
         return false;
     }
 
+    bool is_oscillating() {
+        if (!previously_stable) {
+            return false;
+        }
+
+        double threshold = std::max(best_variance * oscillation_multiplier, variance_floor);
+
+        return gyro_variance > threshold;
+    }
+
+    double calculate_gradient(double current_gain, double previous_gain) {
+        double delta_gain = current_gain - previous_gain;
+        double delta_error = total_error - previous_error;
+
+        if (std::abs(delta_gain) < 0.00001) {
+            return 0.0;
+        }
+
+        return delta_error / delta_gain;
+    }
+
+    double calculate_step(double gradient, double learning_rate, double min_step, double max_step) {
+        double step = -learning_rate * gradient;
+
+        return std::clamp(step, min_step, max_step);
+    }
+
+    void save_previous_measurements() {
+        previous_error = total_error;
+        previous_kp = _pitch_Kp;
+        previous_kd = _pitch_Kd;
+
+        gradient_ready = true;
+    }
+
+    bool update_gains() {
+        switch (state) {
+            case TUNE_KP:
+                if (is_stable()) {
+                    previously_stable = true;
+                    if (gyro_variance < best_variance) {
+                        best_variance = gyro_variance;
+                    }
+                }
+                if (previously_stable && is_oscillating()) {
+                    state = TUNE_KD;
+                    gradient_ready = false;
+                    return false;
+                }
+
+                if (!gradient_ready) {
+                    kp_step = min_kp_step;
+                }
+                else {
+                    double gradient = calculate_gradient(_pitch_Kp, previous_kp);
+                    kp_step = calculate_step(gradient, learning_rate_kp, min_kp_step, max_kp_step);
+                }
+
+                if (kp_step <= 0.0) {
+                    return false;
+                }
+
+                if (_pitch_Kp + kp_step > max_kp) {
+                    RCLCPP_WARN(this->get_logger(), "Max Kp reached");
+                    return false;
+                }
+
+                save_previous_measurements();
+                _pitch_Kp += kp_step;
+                return true;
+            case TUNE_KD:
+                if (is_stable() && !is_oscillating()) {
+                    state = COMPLETE;
+                    RCLCPP_INFO(this->get_logger(), "Tuning complete: Kp = %.4f, Kd = %.4f", _pitch_Kp, _pitch_Kd);
+                    return false;
+                }
+
+                if (!gradient_reay) {
+                    kd_step = min_kd_step;
+                }
+                else {
+                    double gradient = calculate_gradient(_pitch_Kd, previous_kd);
+                    kd_step = calculate_step(gradient, learning_rate_kd, min_kd_step, max_kd_step);
+                }
+
+                if (kd_step <= 0.0) {
+                    return false;
+                }
+
+                if (_pitch_Kd + kd_step > max_kd) {
+                    RCLCPP_WARN(this->get_logger(), "Max kd reached");
+                    return false;
+                }
+
+                save_previous_measurements();
+                _pitch_Kd += kd_step;
+                return true;
+
+            case COMPLETE:
+                return false;
+        }
+        return false;
+    }
+
+    void clear_samples() {
+        gyro_samples.clear();
+        accel_samples.clear();
+    }
+
     // Variables used by the Node Object //
 
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr _vel_sub;
@@ -245,6 +367,48 @@ private:
         TUNE_KP,
         TUNE_KD,
         COMPLETE
+    };
+
+    double tracking_error = 0.0;
+    double gyro_variance = 0.0;
+    double total_error = 0.0;
+
+    bool previously_stable = false;
+
+    double kp_step = 0.0;
+    double kd_step = 0.0;
+
+    double previous_error = 0.0;
+    double previous_kp = 0.0;
+    double previous_kd = 0.0;
+
+    double learning_rate_kp = 0.1;
+    double learning_rate_kd = 0.1;
+
+    double min_kp_step = 0.1;
+    double max_kp_step = 0.2;
+
+    double min_kd_step = 0.1;
+    double max_kd_step = 0.2;
+
+    double max_kp = 1.0;
+    double max_kd = 1.0;
+
+    bool gradient_ready = false;
+
+    double accel_ref = 0.1;
+    double variance_ref = 10.0;
+
+    double accel_threshold = 0.1;
+    double variance_threshold = 10.0;
+
+    double oscillation_multiplier = 3.0;
+    double variance_floor = 0.1;
+
+    double best_variance = std::numeric_limits<double>::infinity();
+
+    std::array<double, 3> target_accel = {
+        0.0, 0.0, 0.0
     };
 
     TuningState state = TUNE_KP;
