@@ -7,6 +7,8 @@
 #include <functional>
 #include <stdexcept>
 #include <cstdint>
+#include <vector>
+#include <utility>
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
@@ -27,6 +29,45 @@ using nav_msgs::msg::Path;
 using std_msgs::msg::Bool;
 using std_msgs::msg::String;
 
+// Pure control math: no ROS dependencies.
+namespace navigation_math {
+struct Point { double x, y; };
+struct Command { double v, w; };
+
+bool stamp_fresh(int64_t stamp, int64_t now, double max_age, double future) {
+  if (stamp <= 0 || now <= 0) return false;
+  const double age = (static_cast<double>(now) - static_cast<double>(stamp)) * 1e-9;
+  return age >= -future && age <= max_age;
+}
+
+Command tracking(double distance, double error, double kv, double kp,
+                 double max_v, double max_w, double enter, double exit,
+                 bool &turning) {
+  if (std::abs(error) >= enter) turning = true;
+  else if (std::abs(error) <= exit) turning = false;
+  return {turning ? 0.0 : std::min(kv*distance,max_v)*std::max(0.0,std::cos(error)),
+          std::clamp(kp*error,-max_w,max_w)};
+}
+
+// Conservative circular footprint swept along a constant-twist prediction.
+// Extra half-step padding covers the gap between sampled centers.
+bool swept_clear(const std::vector<Point>& points, Command c,
+                 double horizon, double radius) {
+  constexpr int steps = 12;
+  const double pad = std::abs(c.v)*horizon/(2.0*steps);
+  for (int i=0; i<=steps; ++i) {
+    const double t = horizon*i/steps;
+    double x, y;
+    if (std::abs(c.w)<1e-6) { x=c.v*t; y=0.0; }
+    else { x=c.v/c.w*std::sin(c.w*t); y=c.v/c.w*(1-std::cos(c.w*t)); }
+    for (const auto &p: points) {
+      if (std::hypot(p.x-x,p.y-y)<=radius+pad) return false;
+    }
+  }
+  return true;
+}
+}  // namespace navigation_math
+
 class PathController : public rclcpp::Node {
 public:
   PathController() : Node("path_controller") {
@@ -39,9 +80,21 @@ public:
     slow_distance_ = declare_parameter("slowdown_distance", 0.80);
     corridor_ = declare_parameter("corridor_half_width", 0.25);
     rotation_clearance_ = declare_parameter("rotation_clearance", 0.30);
+    turn_enter_ = declare_parameter("turn_enter_angle", 0.65);
+    turn_exit_ = declare_parameter("turn_exit_angle", 0.35);
+    prediction_ = declare_parameter("collision_prediction_seconds", 1.0);
+    max_sensor_age_ = declare_parameter("max_sensor_age", 0.75);
+    future_tolerance_ = declare_parameter("future_stamp_tolerance", 0.20);
     frame_ = declare_parameter<std::string>("global_frame", "map");
     base_frame_ = declare_parameter<std::string>("base_frame", "");
-    if (!(kp_ > 0 && kv_ > 0 && max_v_ > 0 && max_w_ > 0 && margin_ > 0 &&
+    for (double x : {kp_, kv_, max_v_, max_w_, margin_, stop_distance_, slow_distance_,
+                     corridor_, rotation_clearance_, turn_enter_, turn_exit_, prediction_,
+                     max_sensor_age_, future_tolerance_}) {
+      if (!std::isfinite(x)) throw std::invalid_argument("Nonfinite controller parameter");
+    }
+    if (!(turn_exit_ > 0 && turn_enter_ > turn_exit_ && turn_enter_ < 1.57 &&
+          prediction_ > 0 && max_sensor_age_ > 0 && future_tolerance_ >= 0 &&
+          kp_ > 0 && kv_ > 0 && max_v_ > 0 && max_w_ > 0 && margin_ > 0 &&
           rotation_clearance_ > 0 && corridor_ > 0 && stop_distance_ > 0 && slow_distance_ > stop_distance_)) {
       throw std::invalid_argument("Invalid controller parameters");
     }
@@ -68,6 +121,10 @@ public:
 
 private:
   double kp_, kv_, max_v_, max_w_, margin_, stop_distance_, slow_distance_, corridor_, rotation_clearance_;
+  double turn_enter_, turn_exit_, prediction_, max_sensor_age_, future_tolerance_;
+  bool turning_ = false;
+  int64_t pose_stamp_ = 0, scan_stamp_ = 0;
+  std::vector<navigation_math::Point> obstacle_points_;
   std::string frame_, base_frame_, state_ = "IDLE";
   double x_ = 0, y_ = 0, yaw_ = 0;
   double front_ = 0, nearest_ = 0;
@@ -88,6 +145,9 @@ private:
   rclcpp::Subscription<Path>::SharedPtr path_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
 
+  bool fresh_stamp(int64_t stamp) {
+    return navigation_math::stamp_fresh(stamp, now().nanoseconds(), max_sensor_age_, future_tolerance_);
+  }
   bool moving_state() const { return state_ == "EXPLORATION" || state_ == "RETURN_HOME"; }
   void status(bool blocked) {
     Bool m; m.data = complete_; complete_pub_->publish(m);
@@ -101,26 +161,36 @@ private:
     state_stamp_ns_ = now().nanoseconds();
     last_path_ns_ = -1;
     active_ = complete_ = false;
-    index_ = 0; path_ = Path{};
+    index_ = 0; turning_ = false; path_ = Path{};
     stop();
     RCLCPP_INFO(get_logger(), "Mission state: %s; waiting for a fresh path", s.c_str());
   }
   void pose_callback(const PoseStamped &m) {
     pose_ok_ = false;
     if (m.header.frame_id != frame_) return;
+    const int64_t stamp = static_cast<int64_t>(m.header.stamp.sec)*1000000000LL + m.header.stamp.nanosec;
+    if (!fresh_stamp(stamp)) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Sensor timestamp stale, zero or in future; check clock synchronization");
+      return;
+    }
     const auto &p = m.pose.position; const auto &q = m.pose.orientation;
     double n = std::sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w);
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(n) || n < 1e-6) return;
     x_ = p.x; y_ = p.y;
     double a=q.x/n, b=q.y/n, c=q.z/n, d=q.w/n;
     yaw_ = std::atan2(2*(d*c+a*b), 1-2*(b*b+c*c));
-    last_pose_ = Clock::now(); pose_ok_ = true;
+    pose_stamp_ = stamp; last_pose_ = Clock::now(); pose_ok_ = true;
   }
   void path_callback(const Path &m) {
     if (!moving_state()) return;
     // Planner must stamp each new route with its current ROS time after seeing mission_state.
-    int64_t stamp = rclcpp::Time(m.header.stamp).nanoseconds();
-    if (stamp <= 0 || stamp < state_stamp_ns_ || stamp <= last_path_ns_) return;
+    int64_t stamp = static_cast<int64_t>(m.header.stamp.sec)*1000000000LL + m.header.stamp.nanosec;
+    if (stamp <= 0 || stamp < state_stamp_ns_ || stamp <= last_path_ns_) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+        "Rejected path timestamp; planner should restamp and retry after state transition");
+      return;
+    }
+    if ((static_cast<double>(stamp)-static_cast<double>(now().nanoseconds()))*1e-9 > future_tolerance_) return;
     if (m.header.frame_id != frame_) { active_ = complete_ = false; stop(); return; }
     for (const auto &p : m.poses) {
       if ((!p.header.frame_id.empty() && p.header.frame_id != frame_) ||
@@ -138,12 +208,17 @@ private:
       }
       if (same) return;
     }
-    path_ = m; index_ = 0; complete_ = false; active_ = !m.poses.empty();
+    path_ = m; index_ = 0; turning_ = false; complete_ = false; active_ = !m.poses.empty();
     stop();
     RCLCPP_INFO(get_logger(), "Accepted %zu waypoints", m.poses.size());
   }
   void scan_callback(const sensor_msgs::msg::LaserScan &m) {
     scan_ok_ = false;
+    const int64_t stamp = static_cast<int64_t>(m.header.stamp.sec)*1000000000LL + m.header.stamp.nanosec;
+    if (!fresh_stamp(stamp)) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Sensor timestamp stale, zero or in future; check clock synchronization");
+      return;
+    }
     if (base_frame_.empty() || m.header.frame_id.empty() || m.ranges.empty() ||
         !std::isfinite(m.angle_min) || !std::isfinite(m.angle_increment) ||
         !std::isfinite(m.range_min) || !std::isfinite(m.range_max) || m.range_min < 0 ||
@@ -159,6 +234,8 @@ private:
     }
     double front=std::numeric_limits<double>::infinity(), nearest=front;
     size_t valid=0, front_rays=0, valid_front=0;
+    std::vector<navigation_math::Point> points;
+    points.reserve(m.ranges.size());
     for (size_t i=0; i<m.ranges.size(); ++i) {
       double r=m.ranges[i], a=m.angle_min+i*m.angle_increment;
       tf2::Vector3 ray(std::cos(a),std::sin(a),0);
@@ -174,24 +251,29 @@ private:
       if (r<m.range_min) { nearest=0; front=0; ++valid; if(forward) ++valid_front; continue; }
       ++valid; if (forward) ++valid_front;
       auto p=tf*(ray*r);
+      points.push_back({p.x(),p.y()});
       nearest=std::min(nearest,std::hypot(p.x(),p.y()));
       if (p.x()>0 && std::abs(p.y())<=corridor_) front=std::min(front,p.x());
     }
     if (valid < 0.7*m.ranges.size() || front_rays==0 || valid_front < 0.7*front_rays) return;
-    front_=front; nearest_=nearest; last_scan_=Clock::now(); scan_ok_=true;
+    obstacle_points_=std::move(points);
+    front_=front; nearest_=nearest; scan_stamp_=stamp;
+    last_scan_=Clock::now(); scan_ok_=true;
   }
   void control_loop() {
     if (!state_received_ || Clock::now()-last_state_>1000ms) {
-      active_=complete_=false; stop(); return;
+      active_=complete_=false; turning_=false; stop(); return;
     }
     if (!moving_state() || !active_) { stop(); return; }
-    if (!pose_ok_ || !scan_ok_ || Clock::now()-last_pose_>500ms || Clock::now()-last_scan_>500ms) {
+    if (!pose_ok_ || !scan_ok_ || Clock::now()-last_pose_>500ms || Clock::now()-last_scan_>500ms ||
+        !fresh_stamp(pose_stamp_) || !fresh_stamp(scan_stamp_)) {
       stop(); return;
     }
     while (index_ < path_.poses.size()) {
       const auto &g=path_.poses[index_].pose.position;
       if (std::hypot(g.x-x_,g.y-y_)>=margin_) break;
       ++index_;
+      turning_=false;
     }
     if (index_ == path_.poses.size()) {
       active_=false; complete_=true; stop(); RCLCPP_INFO(get_logger(), "Path complete"); return;
@@ -201,18 +283,20 @@ private:
     double dx=g.x-x_, dy=g.y-y_, distance=std::hypot(dx,dy);
     double e=std::atan2(dy,dx)-yaw_;
     e=std::atan2(std::sin(e),std::cos(e));
-    double v=std::min(kv_*distance,max_v_)*std::max(0.0,std::cos(e));
-    double w=std::clamp(kp_*e,-max_w_,max_w_);
-    // Turn in place for large heading errors, or when the front corridor is blocked
-    // but the waypoint is substantially off-axis and the rotation footprint is clear.
-    if (std::abs(e)>0.65) v=0;
+    auto c=navigation_math::tracking(distance,e,kv_,kp_,max_v_,max_w_,
+                                      turn_enter_,turn_exit_,turning_);
+    // Keep rotation independent of forward-corridor obstruction, provided
+    // the circular rotation footprint is clear and heading needs correction.
     if (front_<=stop_distance_) {
-      if (std::abs(e)>0.45) { Twist m; m.angular.z=w; cmd_pub_->publish(m); status(false); }
-      else stop(true);
-      return;
+      if (turning_) { c.v=0; }
+      else { stop(true); return; }
+    } else {
+      c.v*=std::clamp((front_-stop_distance_)/(slow_distance_-stop_distance_),0.0,1.0);
     }
-    v*=std::clamp((front_-stop_distance_)/(slow_distance_-stop_distance_),0.0,1.0);
-    Twist cmd; cmd.linear.x=v; cmd.angular.z=w;
+    if (!navigation_math::swept_clear(obstacle_points_,c,prediction_,rotation_clearance_)) {
+      stop(true); return;
+    }
+    Twist cmd; cmd.linear.x=c.v; cmd.angular.z=c.w;
     cmd_pub_->publish(cmd); status(false);
   }
 };
