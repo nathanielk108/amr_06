@@ -1,1 +1,24 @@
-
+calibrated: false
+pink_prior: 0.5
+pink:
+  mean:
+  - 186.1904761904762
+  - 120.85714285714286
+  variance:
+  - 202.53514739228032
+  - 35.83673469387666
+background:
+  mean:
+  - 146.3095238095238
+  - 133.92857142857142
+  variance:
+  - 1828.594671201778
+  - 2488.16156462497
+provisional: true
+model_source: synthetic RGB swatches, not camera calibrated
+hsv_gate:
+  enabled: true
+  h_min: 155
+  h_max: 172
+  s_min: 90
+  v_min: 55
