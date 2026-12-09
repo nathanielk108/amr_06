@@ -1,4 +1,4 @@
-"""Two-class Gaussian Naive Bayes on OpenCV LAB chroma (a,b)."""
+"""Gaussian Naive Bayes on LAB chroma with optional hot-pink HSV gate."""
 import cv2
 import numpy as np
 
@@ -22,11 +22,19 @@ def fit(pink, background, prior=0.05):
 
 class GaussianColor:
     def __init__(self, model):
-        if not model.get('calibrated', False):
+        if not (model.get('calibrated', False) or model.get('provisional', False)):
             raise ValueError('Model has not been calibrated')
         prior = float(model['pink_prior'])
         if not 0 < prior < 1:
             raise ValueError('Invalid class prior')
+        self.hsv_gate = model.get('hsv_gate', {})
+        self.h_min = int(self.hsv_gate.get('h_min', 155))
+        self.h_max = int(self.hsv_gate.get('h_max', 172))
+        self.s_min = int(self.hsv_gate.get('s_min', 90))
+        self.v_min = int(self.hsv_gate.get('v_min', 55))
+        if not (0 <= self.h_min <= self.h_max <= 179 and
+                0 <= self.s_min <= 255 and 0 <= self.v_min <= 255):
+            raise ValueError('Invalid HSV gate')
         self.classes = []
         for name, p in [('pink', prior), ('background', 1-prior)]:
             mean = np.asarray(model[name]['mean'], dtype=np.float32)
@@ -41,7 +49,16 @@ class GaussianColor:
         for mean, var, prior in self.classes:
             scores.append(prior - 0.5*np.sum(np.log(2*np.pi*var)+(x-mean)**2/var, axis=-1))
         # Stable sigmoid of the log posterior odds.
-        return 1/(1+np.exp(-np.clip(scores[0]-scores[1], -60, 60)))
+        posterior = 1/(1+np.exp(-np.clip(scores[0]-scores[1], -60, 60)))
+        mean, var, _ = self.classes[0]
+        distance_sq = np.sum((x-mean)**2/var, axis=-1)
+        accepted = distance_sq <= 11.83
+        if self.hsv_gate.get('enabled', True):
+            hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+            h, s, v = cv2.split(hsv)
+            accepted &= ((h >= self.h_min) & (h <= self.h_max) &
+                         (s >= self.s_min) & (v >= self.v_min))
+        return np.where(accepted, posterior, 0.0)
 
 
 def find_rag(probability, threshold=0.90, min_area=250, min_fill=0.45, min_circularity=0.45):
