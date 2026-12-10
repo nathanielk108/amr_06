@@ -59,7 +59,7 @@ class NavigationTest(Node):
                 self.get_logger().info('Test ended or odometry lost; publishing IDLE')
             self.finished = True
         active = self.start is not None and not self.finished
-        self.state_pub.publish(String(data='EXPLORATION' if active else 'IDLE'))
+        self.state_pub.publish(String(data='RETURN_HOME' if active else 'IDLE'))
         if active and not self.sent and now-self.start >= 1.0:
             # Wait for DDS matching before publishing the one-shot path.
             if self.path_pub.get_subscription_count() == 0 or self.state_pub.get_subscription_count() == 0:
