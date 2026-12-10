@@ -284,7 +284,10 @@ private:
         continue;
       }
       if (!std::isfinite(r) || r>m.range_max) { ++other_invalid; continue; }
-      if (r<m.range_min) { ++below_min; nearest=0; front=0; ++valid; if(forward) ++valid_front; continue; }
+      // LaserScan finite values outside the specified range are invalid.
+      // Do not count them as observed free space or synthesize a zero-range hit.
+      // Negative infinity above still triggers the conservative close-hit stop.
+      if (r<m.range_min) { ++below_min; continue; }
       ++valid; if (forward) ++valid_front;
       auto p=tf*(ray*r);
       points.push_back({p.x(),p.y()});
@@ -300,6 +303,11 @@ private:
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
           "Scan rejected: valid=%zu/%zu front_valid=%zu/%zu", valid, m.ranges.size(), valid_front, front_rays);
       return;
+    }
+    if (below_min > 0 && nearest > rotation_clearance_) {
+      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 5000,
+          "LIDAR: discarded %zu below-min invalid rays; coverage=%zu/%zu front=%zu/%zu nearest_valid=%.3f m",
+          below_min, valid, m.ranges.size(), valid_front, front_rays, nearest);
     }
     if (nearest <= rotation_clearance_) {
       const auto &origin=tf.getOrigin();
