@@ -42,7 +42,7 @@ public:
     home_sub_=create_subscription<PoseStamped>("home_pose",rclcpp::QoS(1).reliable().transient_local(),
       [this](PoseStamped::ConstSharedPtr m) {
         // Freeze home at start of mission. A later home update cannot move our goal.
-        if(state_=="IDLE" && valid(*m)) { home_=*m; home_ok_=true; }
+        if((state_=="IDLE" || state_=="COMPLETE") && valid(*m)) { home_=*m; home_ok_=true; }
       });
     target_sub_=create_subscription<Bool>("target_detected",10,
       [this](Bool::ConstSharedPtr m) {
@@ -50,6 +50,15 @@ public:
           found_=true; publish_found();
           RCLCPP_INFO(get_logger(),"Pink rag confirmed");
         }
+      });
+    complete_sub_=create_subscription<Bool>("path_complete",rclcpp::QoS(1).reliable(),
+      [this](Bool::ConstSharedPtr m) {
+        if (state_ != "RETURN_HOME") return;
+        // Require a fresh false -> true sequence after entering return mode.
+        // A latched or delayed completion from an earlier mission is insufficient.
+        if (!m->data) { saw_incomplete_=true; route_complete_=false; }
+        else if (saw_incomplete_) route_complete_=true;
+        last_route_status_=Clock::now();
       });
     start_srv_=create_service<Trigger>("start_mission",[this](const std::shared_ptr<Trigger::Request>,std::shared_ptr<Trigger::Response> res) {
       if(state_!="IDLE" && state_!="COMPLETE") { res->message="Mission already running"; return; }
@@ -71,13 +80,15 @@ private:
   std::string state_="IDLE", frame_;
   double duration_, tolerance_, return_timeout_;
   bool return_on_detection_, pose_ok_=false, home_ok_=false, found_=false;
+  bool saw_incomplete_=false, route_complete_=false;
+  Clock::time_point last_route_status_{};
   PoseStamped pose_,home_;
   Clock::time_point last_pose_,start_,return_start_,at_home_since_{};
   int64_t first_home_stamp_=0, last_pose_stamp_=0;
   rclcpp::Publisher<String>::SharedPtr state_pub_;
   rclcpp::Publisher<Bool>::SharedPtr found_pub_;
   rclcpp::Subscription<PoseStamped>::SharedPtr pose_sub_,home_sub_;
-  rclcpp::Subscription<Bool>::SharedPtr target_sub_;
+  rclcpp::Subscription<Bool>::SharedPtr target_sub_,complete_sub_;
   rclcpp::Service<Trigger>::SharedPtr start_srv_,return_srv_,stop_srv_;
   rclcpp::TimerBase::SharedPtr timer_;
   bool valid(const PoseStamped &p) const {
@@ -94,6 +105,7 @@ private:
   void publish_found() { Bool m; m.data=found_; found_pub_->publish(m); }
   void transition(const std::string &s) {
     state_=s; at_home_since_=Clock::time_point{}; first_home_stamp_=0;
+    saw_incomplete_=false; route_complete_=false; last_route_status_=Clock::time_point{};
     if(s=="RETURN_HOME") return_start_=Clock::now();
     publish_state();
     RCLCPP_INFO(get_logger(),"Mission state: %s",s.c_str());
@@ -109,9 +121,12 @@ private:
         RCLCPP_ERROR(get_logger(),"Return timeout; mission stopped without declaring success");
         transition("IDLE"); return;
       }
-      if(!fresh_pose() || !home_ok_) { at_home_since_=Clock::time_point{}; return; }
+      if(!fresh_pose() || !home_ok_ || !route_complete_ ||
+          Clock::now()-last_route_status_>1000ms) {
+        at_home_since_=Clock::time_point{}; return;
+      }
       double d=std::hypot(pose_.pose.position.x-home_.pose.position.x,pose_.pose.position.y-home_.pose.position.y);
-      // Require a sustained home-position observation, not merely completion of an arbitrary path.
+      // Require completed route AND sustained home-position feedback.
       if(d<=tolerance_) {
         if(at_home_since_==Clock::time_point{}) {
           at_home_since_=Clock::now(); first_home_stamp_=stamp_ns(pose_);
