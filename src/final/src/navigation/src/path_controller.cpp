@@ -34,10 +34,10 @@ namespace navigation_math {
 struct Point { double x, y; };
 struct Command { double v, w; };
 
-bool stamp_fresh(int64_t stamp, int64_t now, double max_age, double future) {
-  if (stamp <= 0 || now <= 0) return false;
-  const double age = (static_cast<double>(now) - static_cast<double>(stamp)) * 1e-9;
-  return age >= -future && age <= max_age;
+// Only compare stamps from the same input stream, never with our wall clock.
+// The steady-clock receipt watchdog separately detects missing updates.
+bool newer_stamp(int64_t stamp, int64_t previous) {
+  return stamp > 0 && stamp > previous;
 }
 
 Command tracking(double distance, double error, double kv, double kp,
@@ -83,17 +83,14 @@ public:
     turn_enter_ = declare_parameter("turn_enter_angle", 0.65);
     turn_exit_ = declare_parameter("turn_exit_angle", 0.35);
     prediction_ = declare_parameter("collision_prediction_seconds", 1.0);
-    max_sensor_age_ = declare_parameter("max_sensor_age", 0.75);
-    future_tolerance_ = declare_parameter("future_stamp_tolerance", 0.20);
     frame_ = declare_parameter<std::string>("global_frame", "map");
     base_frame_ = declare_parameter<std::string>("base_frame", "");
     for (double x : {kp_, kv_, max_v_, max_w_, margin_, stop_distance_, slow_distance_,
-                     corridor_, rotation_clearance_, turn_enter_, turn_exit_, prediction_,
-                     max_sensor_age_, future_tolerance_}) {
+                     corridor_, rotation_clearance_, turn_enter_, turn_exit_, prediction_}) {
       if (!std::isfinite(x)) throw std::invalid_argument("Nonfinite controller parameter");
     }
     if (!(turn_exit_ > 0 && turn_enter_ > turn_exit_ && turn_enter_ < 1.57 &&
-          prediction_ > 0 && max_sensor_age_ > 0 && future_tolerance_ >= 0 &&
+          prediction_ > 0 &&
           kp_ > 0 && kv_ > 0 && max_v_ > 0 && max_w_ > 0 && margin_ > 0 &&
           rotation_clearance_ > 0 && corridor_ > 0 && stop_distance_ > 0 && slow_distance_ > stop_distance_)) {
       throw std::invalid_argument("Invalid controller parameters");
@@ -103,25 +100,26 @@ public:
     cmd_pub_ = create_publisher<Twist>("cmd_vel", 10);
     complete_pub_ = create_publisher<Bool>("path_complete", 10);
     blocked_pub_ = create_publisher<Bool>("path_blocked", 10);
-    pose_sub_ = create_subscription<PoseStamped>("estimated_pose", rclcpp::SensorDataQoS(),
+    pose_sub_ = create_subscription<PoseStamped>("estimated_pose", rclcpp::SensorDataQoS().keep_last(1),
         [this](PoseStamped::ConstSharedPtr m) { pose_callback(*m); });
     // Odometry is used only to discover the base frame, not as global pose feedback.
-    odom_sub_ = create_subscription<nav_msgs::msg::Odometry>("odom", rclcpp::SensorDataQoS(),
+    odom_sub_ = create_subscription<nav_msgs::msg::Odometry>("odom", rclcpp::SensorDataQoS().keep_last(1),
         [this](nav_msgs::msg::Odometry::ConstSharedPtr m) {
           if (base_frame_.empty()) base_frame_ = m->child_frame_id;
         });
-    scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>("scan", rclcpp::SensorDataQoS(),
+    scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>("scan", rclcpp::SensorDataQoS().keep_last(1),
         [this](sensor_msgs::msg::LaserScan::ConstSharedPtr m) { scan_callback(*m); });
     state_sub_ = create_subscription<String>("mission_state", rclcpp::QoS(1).reliable().transient_local(),
         [this](String::ConstSharedPtr m) { state_callback(m->data); });
-    path_sub_ = create_subscription<Path>("planned_path", 10,
+    path_sub_ = create_subscription<Path>("planned_path", rclcpp::QoS(1).reliable(),
         [this](Path::ConstSharedPtr m) { path_callback(*m); });
     timer_ = create_wall_timer(100ms, [this]() { control_loop(); });
+    RCLCPP_INFO(get_logger(), "Controller ready: source stamp ordering + 500 ms local receipt watchdogs; no cross-clock age checks");
   }
 
 private:
   double kp_, kv_, max_v_, max_w_, margin_, stop_distance_, slow_distance_, corridor_, rotation_clearance_;
-  double turn_enter_, turn_exit_, prediction_, max_sensor_age_, future_tolerance_;
+  double turn_enter_, turn_exit_, prediction_;
   bool turning_ = false;
   int64_t pose_stamp_ = 0, scan_stamp_ = 0;
   std::vector<navigation_math::Point> obstacle_points_;
@@ -131,7 +129,7 @@ private:
   bool pose_ok_ = false, scan_ok_ = false, active_ = false, complete_ = false;
   Clock::time_point last_pose_, last_scan_, last_state_;
   bool state_received_ = false;
-  int64_t state_stamp_ns_ = 0, last_path_ns_ = -1;
+  int64_t last_path_ns_ = 0;
   Path path_;
   size_t index_ = 0;
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
@@ -145,9 +143,6 @@ private:
   rclcpp::Subscription<Path>::SharedPtr path_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
 
-  bool fresh_stamp(int64_t stamp) {
-    return navigation_math::stamp_fresh(stamp, now().nanoseconds(), max_sensor_age_, future_tolerance_);
-  }
   bool moving_state() const { return state_ == "EXPLORATION" || state_ == "RETURN_HOME"; }
   void status(bool blocked) {
     Bool m; m.data = complete_; complete_pub_->publish(m);
@@ -158,46 +153,44 @@ private:
     state_received_ = true; last_state_ = Clock::now();
     if (s == state_) return;
     state_ = s;
-    state_stamp_ns_ = now().nanoseconds();
-    last_path_ns_ = -1;
+    // Preserve the planner's high-water stamp across state transitions.
+    // The planner must issue a new route after observing the new state.
     active_ = complete_ = false;
     index_ = 0; turning_ = false; path_ = Path{};
     stop();
     RCLCPP_INFO(get_logger(), "Mission state: %s; waiting for a fresh path", s.c_str());
   }
   void pose_callback(const PoseStamped &m) {
-    pose_ok_ = false;
-    if (m.header.frame_id != frame_) return;
+    const auto received = Clock::now();
     const int64_t stamp = static_cast<int64_t>(m.header.stamp.sec)*1000000000LL + m.header.stamp.nanosec;
-    const int64_t now_ns = now().nanoseconds();
-    const double age = (static_cast<double>(now_ns) - static_cast<double>(stamp)) * 1e-9;
-    if (!navigation_math::stamp_fresh(stamp, now_ns, max_sensor_age_, future_tolerance_)) {
-      RCLCPP_WARN_THROTTLE(
-          get_logger(), *get_clock(), 2000,
-          "Pose timestamp rejected: age=%.6f s, stamp_ns=%lld, now_ns=%lld, allowed=[-%.3f, %.3f] s",
-          age, static_cast<long long>(stamp), static_cast<long long>(now_ns),
-          future_tolerance_, max_sensor_age_);
+    if (!navigation_math::newer_stamp(stamp, pose_stamp_)) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "Pose stamp zero, duplicate or out of order; ignoring update");
       return;
     }
-    RCLCPP_INFO_ONCE(get_logger(), "Pose timestamp accepted: age=%.6f s", age);
+    pose_stamp_ = stamp;
+    pose_ok_ = false;
+    if (m.header.frame_id != frame_) return;
     const auto &p = m.pose.position; const auto &q = m.pose.orientation;
     double n = std::sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w);
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(n) || n < 1e-6) return;
     x_ = p.x; y_ = p.y;
     double a=q.x/n, b=q.y/n, c=q.z/n, d=q.w/n;
     yaw_ = std::atan2(2*(d*c+a*b), 1-2*(b*b+c*c));
-    pose_stamp_ = stamp; last_pose_ = Clock::now(); pose_ok_ = true;
+    last_pose_ = received; pose_ok_ = true;
+    RCLCPP_INFO_ONCE(get_logger(), "Pose accepted (source order; local receipt watchdog)");
   }
   void path_callback(const Path &m) {
-    if (!moving_state()) return;
-    // Planner must stamp each new route with its current ROS time after seeing mission_state.
+    // Source order only. A mission transition clears the active path; planner
+    // must send a newly stamped path for the new state. Path lacks a mission ID.
     int64_t stamp = static_cast<int64_t>(m.header.stamp.sec)*1000000000LL + m.header.stamp.nanosec;
-    if (stamp <= 0 || stamp < state_stamp_ns_ || stamp <= last_path_ns_) {
+    if (!navigation_math::newer_stamp(stamp, last_path_ns_)) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-        "Rejected path timestamp; planner should restamp and retry after state transition");
+        "Path stamp zero, duplicate or out of order; planner should publish a newly stamped route");
       return;
     }
-    if ((static_cast<double>(stamp)-static_cast<double>(now().nanoseconds()))*1e-9 > future_tolerance_) return;
+    last_path_ns_ = stamp;
+    if (!moving_state()) return;
     if (m.header.frame_id != frame_) { active_ = complete_ = false; stop(); return; }
     for (const auto &p : m.poses) {
       if ((!p.header.frame_id.empty() && p.header.frame_id != frame_) ||
@@ -205,7 +198,6 @@ private:
         active_ = complete_ = false; stop(); return;
       }
     }
-    last_path_ns_ = stamp;
     // Repeated identical active paths do not reset waypoint progress.
     if ((active_ || complete_) && m.poses.size() == path_.poses.size()) {
       bool same = true;
@@ -220,19 +212,15 @@ private:
     RCLCPP_INFO(get_logger(), "Accepted %zu waypoints", m.poses.size());
   }
   void scan_callback(const sensor_msgs::msg::LaserScan &m) {
-    scan_ok_ = false;
+    const auto received = Clock::now();
     const int64_t stamp = static_cast<int64_t>(m.header.stamp.sec)*1000000000LL + m.header.stamp.nanosec;
-    const int64_t now_ns = now().nanoseconds();
-    const double age = (static_cast<double>(now_ns) - static_cast<double>(stamp)) * 1e-9;
-    if (!navigation_math::stamp_fresh(stamp, now_ns, max_sensor_age_, future_tolerance_)) {
-      RCLCPP_WARN_THROTTLE(
-          get_logger(), *get_clock(), 2000,
-          "Scan timestamp rejected: age=%.6f s, stamp_ns=%lld, now_ns=%lld, allowed=[-%.3f, %.3f] s",
-          age, static_cast<long long>(stamp), static_cast<long long>(now_ns),
-          future_tolerance_, max_sensor_age_);
+    if (!navigation_math::newer_stamp(stamp, scan_stamp_)) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "Scan stamp zero, duplicate or out of order; ignoring update");
       return;
     }
-    RCLCPP_INFO_ONCE(get_logger(), "Scan timestamp accepted: age=%.6f s", age);
+    scan_stamp_ = stamp;
+    scan_ok_ = false;
     if (base_frame_.empty() || m.header.frame_id.empty() || m.ranges.empty() ||
         !std::isfinite(m.angle_min) || !std::isfinite(m.angle_increment) ||
         !std::isfinite(m.range_min) || !std::isfinite(m.range_max) || m.range_min < 0 ||
@@ -271,16 +259,17 @@ private:
     }
     if (valid < 0.7*m.ranges.size() || front_rays==0 || valid_front < 0.7*front_rays) return;
     obstacle_points_=std::move(points);
-    front_=front; nearest_=nearest; scan_stamp_=stamp;
-    last_scan_=Clock::now(); scan_ok_=true;
+    front_=front; nearest_=nearest;
+    last_scan_=received; scan_ok_=true;
+    RCLCPP_INFO_ONCE(get_logger(), "Scan accepted (source order; local receipt watchdog)");
   }
   void control_loop() {
     if (!state_received_ || Clock::now()-last_state_>1000ms) {
       active_=complete_=false; turning_=false; stop(); return;
     }
     if (!moving_state() || !active_) { stop(); return; }
-    if (!pose_ok_ || !scan_ok_ || Clock::now()-last_pose_>500ms || Clock::now()-last_scan_>500ms ||
-        !fresh_stamp(pose_stamp_) || !fresh_stamp(scan_stamp_)) {
+    const auto current = Clock::now();
+    if (!pose_ok_ || !scan_ok_ || current-last_pose_>500ms || current-last_scan_>500ms) {
       stop(); return;
     }
     while (index_ < path_.poses.size()) {
