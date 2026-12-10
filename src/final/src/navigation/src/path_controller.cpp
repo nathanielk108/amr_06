@@ -169,10 +169,17 @@ private:
     pose_ok_ = false;
     if (m.header.frame_id != frame_) return;
     const int64_t stamp = static_cast<int64_t>(m.header.stamp.sec)*1000000000LL + m.header.stamp.nanosec;
-    if (!fresh_stamp(stamp)) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Sensor timestamp stale, zero or in future; check clock synchronization");
+    const int64_t now_ns = now().nanoseconds();
+    const double age = (static_cast<double>(now_ns) - static_cast<double>(stamp)) * 1e-9;
+    if (!navigation_math::stamp_fresh(stamp, now_ns, max_sensor_age_, future_tolerance_)) {
+      RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "Pose timestamp rejected: age=%.6f s, stamp_ns=%lld, now_ns=%lld, allowed=[-%.3f, %.3f] s",
+          age, static_cast<long long>(stamp), static_cast<long long>(now_ns),
+          future_tolerance_, max_sensor_age_);
       return;
     }
+    RCLCPP_INFO_ONCE(get_logger(), "Pose timestamp accepted: age=%.6f s", age);
     const auto &p = m.pose.position; const auto &q = m.pose.orientation;
     double n = std::sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w);
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(n) || n < 1e-6) return;
@@ -215,10 +222,17 @@ private:
   void scan_callback(const sensor_msgs::msg::LaserScan &m) {
     scan_ok_ = false;
     const int64_t stamp = static_cast<int64_t>(m.header.stamp.sec)*1000000000LL + m.header.stamp.nanosec;
-    if (!fresh_stamp(stamp)) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Sensor timestamp stale, zero or in future; check clock synchronization");
+    const int64_t now_ns = now().nanoseconds();
+    const double age = (static_cast<double>(now_ns) - static_cast<double>(stamp)) * 1e-9;
+    if (!navigation_math::stamp_fresh(stamp, now_ns, max_sensor_age_, future_tolerance_)) {
+      RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000,
+          "Scan timestamp rejected: age=%.6f s, stamp_ns=%lld, now_ns=%lld, allowed=[-%.3f, %.3f] s",
+          age, static_cast<long long>(stamp), static_cast<long long>(now_ns),
+          future_tolerance_, max_sensor_age_);
       return;
     }
+    RCLCPP_INFO_ONCE(get_logger(), "Scan timestamp accepted: age=%.6f s", age);
     if (base_frame_.empty() || m.header.frame_id.empty() || m.ranges.empty() ||
         !std::isfinite(m.angle_min) || !std::isfinite(m.angle_increment) ||
         !std::isfinite(m.range_min) || !std::isfinite(m.range_max) || m.range_min < 0 ||
