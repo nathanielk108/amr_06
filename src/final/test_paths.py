@@ -89,7 +89,7 @@ class PathTest(Node):
         self.side = self.declare_parameter('side', 0.5).value
         self.timeout = self.declare_parameter('timeout_sec', 0.0).value
         self.spacing = self.declare_parameter('waypoint_spacing', 0.20).value
-        if self.route not in (*ROUTES, *CURVES) or not math.isfinite(self.side) or not 0.25 <= self.side <= 1.0:
+        if self.route not in (*ROUTES, *CURVES, 'wander') or not math.isfinite(self.side) or not 0.25 <= self.side <= 1.0:
             raise ValueError('Use a supported route and side between 0.25 and 1.0 m')
         if self.route in CURVES and self.side < 0.5:
             raise ValueError('Use side >= 0.5 m for curves to avoid tight turns')
@@ -98,7 +98,8 @@ class PathTest(Node):
         if not math.isfinite(self.timeout) or self.timeout < 0:
             raise ValueError('Invalid timeout_sec')
         if self.timeout == 0:
-            self.timeout = (TIMEOUTS[self.route]*max(1.0, self.side/0.5)
+            self.timeout = (15.0 if self.route == 'wander' else
+                            TIMEOUTS[self.route]*max(1.0, self.side/0.5)
                             if self.route in ROUTES else
                             max(60., 25.+30.*route_length(local_route(self.route,self.side,self.spacing))))
         self.pose_pub = self.create_publisher(PoseStamped, 'estimated_pose', 1)
@@ -199,17 +200,21 @@ class PathTest(Node):
                 return
             if now-self.ready_since < 1.0:
                 return
-            self.goals = world_route(self.route, self.side, *self.xy_yaw, spacing=self.spacing)
+            self.goals = ([] if self.route == 'wander' else
+                          world_route(self.route, self.side, *self.xy_yaw, spacing=self.spacing))
             self.started = now
             self.phase = 'active'
-            self.get_logger().info('Waypoints: ' + ', '.join(f'({x:.3f}, {y:.3f})' for x,y in self.goals))
+            self.get_logger().info('Reactive wandering; no path published' if self.route == 'wander' else
+                                   'Waypoints: ' + ', '.join(f'({x:.3f}, {y:.3f})' for x,y in self.goals))
         if not fresh or not connected:
             self.finish('Odometry or controller connection lost')
             return
         if now-self.started >= self.timeout:
             self.finish('Test timed out')
             return
-        self.state_pub.publish(String(data='EXPLORATION'))
+        self.state_pub.publish(String(data='EXPLORATION' if self.route == 'wander' else 'RETURN_HOME'))
+        if self.route == 'wander':
+            return
         # Send the identical route again at 2 Hz, with a fresh planner stamp.
         # The working controller explicitly preserves progress on identical paths.
         if now-self.started >= 1.0 and (self.last_path is None or now-self.last_path >= 0.5):
