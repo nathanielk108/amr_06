@@ -85,6 +85,16 @@ public:
     prediction_ = declare_parameter("collision_prediction_seconds", 1.0);
     frame_ = declare_parameter<std::string>("global_frame", "map");
     base_frame_ = declare_parameter<std::string>("base_frame", "");
+    // Explicit alternative to TF for the measured, rigid TTB06 LiDAR mount.
+    // Do not apply both transforms: fixed mode replaces the TF lookup.
+    fixed_lidar_transform_ = declare_parameter("fixed_lidar_transform", false);
+    if (fixed_lidar_transform_) {
+      if (base_frame_.empty()) base_frame_ = "base_link";
+      if (base_frame_ != "base_link") {
+        throw std::invalid_argument("Fixed LiDAR transform requires base_link");
+      }
+      RCLCPP_WARN(get_logger(), "Fixed LiDAR transform enabled: base_link <- rplidar_link, yaw=+90 deg, offset=(-0.040, 0.000, 0.193) m; verify mount before motion");
+    }
     for (double x : {kp_, kv_, max_v_, max_w_, margin_, stop_distance_, slow_distance_,
                      corridor_, rotation_clearance_, turn_enter_, turn_exit_, prediction_}) {
       if (!std::isfinite(x)) throw std::invalid_argument("Nonfinite controller parameter");
@@ -121,6 +131,7 @@ private:
   double kp_, kv_, max_v_, max_w_, margin_, stop_distance_, slow_distance_, corridor_, rotation_clearance_;
   double turn_enter_, turn_exit_, prediction_;
   bool turning_ = false;
+  bool fixed_lidar_transform_ = false;
   int64_t pose_stamp_ = 0, scan_stamp_ = 0;
   std::vector<navigation_math::Point> obstacle_points_;
   std::string frame_, base_frame_, state_ = "IDLE";
@@ -230,16 +241,34 @@ private:
         !std::isfinite(m.range_min) || !std::isfinite(m.range_max) || m.range_min < 0 ||
         m.range_max < slow_distance_ || std::abs(m.angle_increment)*m.ranges.size() < 5.5) return;
     tf2::Transform tf;
-    try {
-      auto t = tf_buffer_->lookupTransform(base_frame_, m.header.frame_id, tf2::TimePointZero);
-      const auto &q=t.transform.rotation; const auto &p=t.transform.translation;
-      tf = tf2::Transform(tf2::Quaternion(q.x,q.y,q.z,q.w), tf2::Vector3(p.x,p.y,p.z));
-    } catch (const tf2::TransformException &e) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Scan TF unavailable: %s", e.what());
-      return;
+    if (fixed_lidar_transform_) {
+      if (base_frame_ != "base_link" || m.header.frame_id != "rplidar_link") {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "Fixed LiDAR frame mismatch: %s <- %s; scan rejected",
+          base_frame_.c_str(), m.header.frame_id.c_str());
+        return;
+      }
+      // Measured +90 degree yaw: (x,y) maps to (-y,x), then translate.
+      constexpr double half_sqrt2 = 0.7071067811865475244;
+      tf = tf2::Transform(tf2::Quaternion(0.0, 0.0, half_sqrt2, half_sqrt2),
+                         tf2::Vector3(-0.040, 0.0, 0.193));
+    } else {
+      try {
+        auto t = tf_buffer_->lookupTransform(base_frame_, m.header.frame_id, tf2::TimePointZero);
+        const auto &q=t.transform.rotation; const auto &p=t.transform.translation;
+        tf = tf2::Transform(tf2::Quaternion(q.x,q.y,q.z,q.w), tf2::Vector3(p.x,p.y,p.z));
+      } catch (const tf2::TransformException &e) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Scan TF unavailable: %s", e.what());
+        return;
+      }
     }
     double front=std::numeric_limits<double>::infinity(), nearest=front;
     size_t valid=0, front_rays=0, valid_front=0;
+    size_t negative_inf=0, below_min=0, positive_inf=0, other_invalid=0;
+    size_t closest_index=0;
+    double closest_raw=std::numeric_limits<double>::quiet_NaN();
+    double closest_x=closest_raw, closest_y=closest_raw;
+    double closest_valid=std::numeric_limits<double>::infinity();
     std::vector<navigation_math::Point> points;
     points.reserve(m.ranges.size());
     for (size_t i=0; i<m.ranges.size(); ++i) {
@@ -250,21 +279,37 @@ private:
       if (forward) ++front_rays;
       if (std::isinf(r)) {
         ++valid; if (forward) ++valid_front;
-        if (r<0) { nearest=0; front=0; }
+        if (r<0) { ++negative_inf; nearest=0; front=0; }
+        else ++positive_inf;
         continue;
       }
-      if (!std::isfinite(r) || r>m.range_max) continue;
-      if (r<m.range_min) { nearest=0; front=0; ++valid; if(forward) ++valid_front; continue; }
+      if (!std::isfinite(r) || r>m.range_max) { ++other_invalid; continue; }
+      if (r<m.range_min) { ++below_min; nearest=0; front=0; ++valid; if(forward) ++valid_front; continue; }
       ++valid; if (forward) ++valid_front;
       auto p=tf*(ray*r);
       points.push_back({p.x(),p.y()});
-      nearest=std::min(nearest,std::hypot(p.x(),p.y()));
+      const double d=std::hypot(p.x(),p.y());
+      if (d < closest_valid) {
+        closest_valid=d; closest_index=i; closest_raw=r;
+        closest_x=p.x(); closest_y=p.y();
+      }
+      nearest=std::min(nearest,d);
       if (p.x()>0 && std::abs(p.y())<=corridor_) front=std::min(front,p.x());
     }
     if (valid < 0.7*m.ranges.size() || front_rays==0 || valid_front < 0.7*front_rays) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
           "Scan rejected: valid=%zu/%zu front_valid=%zu/%zu", valid, m.ranges.size(), valid_front, front_rays);
       return;
+    }
+    if (nearest <= rotation_clearance_) {
+      const auto &origin=tf.getOrigin();
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+        "LIDAR DIAG: nearest=%.3f m below_min=%zu neg_inf=%zu pos_inf=%zu other_invalid=%zu total=%zu range_min=%.3f",
+        nearest, below_min, negative_inf, positive_inf, other_invalid, m.ranges.size(), m.range_min);
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+        "LIDAR GEOMETRY: closest_valid=%.3f m ray=%zu raw=%.3f m point=(%.3f, %.3f) tf=(%.3f, %.3f, %.3f) %s <- %s",
+        closest_valid, closest_index, closest_raw, closest_x, closest_y,
+        origin.x(), origin.y(), origin.z(), base_frame_.c_str(), m.header.frame_id.c_str());
     }
     obstacle_points_=std::move(points);
     front_=front; nearest_=nearest;
