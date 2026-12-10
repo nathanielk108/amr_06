@@ -170,7 +170,11 @@ private:
     }
     pose_stamp_ = stamp;
     pose_ok_ = false;
-    if (m.header.frame_id != frame_) return;
+    if (m.header.frame_id != frame_) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+          "Pose frame mismatch: got %s expected %s", m.header.frame_id.c_str(), frame_.c_str());
+      return;
+    }
     const auto &p = m.pose.position; const auto &q = m.pose.orientation;
     double n = std::sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w);
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(n) || n < 1e-6) return;
@@ -257,7 +261,11 @@ private:
       nearest=std::min(nearest,std::hypot(p.x(),p.y()));
       if (p.x()>0 && std::abs(p.y())<=corridor_) front=std::min(front,p.x());
     }
-    if (valid < 0.7*m.ranges.size() || front_rays==0 || valid_front < 0.7*front_rays) return;
+    if (valid < 0.7*m.ranges.size() || front_rays==0 || valid_front < 0.7*front_rays) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+          "Scan rejected: valid=%zu/%zu front_valid=%zu/%zu", valid, m.ranges.size(), valid_front, front_rays);
+      return;
+    }
     obstacle_points_=std::move(points);
     front_=front; nearest_=nearest;
     last_scan_=received; scan_ok_=true;
@@ -265,11 +273,22 @@ private:
   }
   void control_loop() {
     if (!state_received_ || Clock::now()-last_state_>1000ms) {
+      if (moving_state()) RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+          "STOP: mission heartbeat missing or older than 1 s");
       active_=complete_=false; turning_=false; stop(); return;
     }
-    if (!moving_state() || !active_) { stop(); return; }
+    if (!moving_state() || !active_) {
+      if (moving_state() && !complete_) RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+          "STOP: no active path");
+      stop(); return;
+    }
     const auto current = Clock::now();
     if (!pose_ok_ || !scan_ok_ || current-last_pose_>500ms || current-last_scan_>500ms) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+          "STOP: sensor watchdog: pose_ok=%d scan_ok=%d pose_age=%.3f s scan_age=%.3f s",
+          static_cast<int>(pose_ok_), static_cast<int>(scan_ok_),
+          pose_ok_ ? std::chrono::duration<double>(current-last_pose_).count() : -1.0,
+          scan_ok_ ? std::chrono::duration<double>(current-last_scan_).count() : -1.0);
       stop(); return;
     }
     while (index_ < path_.poses.size()) {
@@ -281,7 +300,10 @@ private:
     if (index_ == path_.poses.size()) {
       active_=false; complete_=true; stop(); RCLCPP_INFO(get_logger(), "Path complete"); return;
     }
-    if (nearest_<=rotation_clearance_) { stop(true); return; }
+    if (nearest_<=rotation_clearance_) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "STOP: nearest obstacle %.3f m", nearest_);
+      stop(true); return;
+    }
     const auto &g=path_.poses[index_].pose.position;
     double dx=g.x-x_, dy=g.y-y_, distance=std::hypot(dx,dy);
     double e=std::atan2(dy,dx)-yaw_;
@@ -292,13 +314,20 @@ private:
     // the circular rotation footprint is clear and heading needs correction.
     if (front_<=stop_distance_) {
       if (turning_) { c.v=0; }
-      else { stop(true); return; }
+      else {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "STOP: forward obstacle %.3f m", front_);
+        stop(true); return;
+      }
     } else {
       c.v*=std::clamp((front_-stop_distance_)/(slow_distance_-stop_distance_),0.0,1.0);
     }
     if (!navigation_math::swept_clear(obstacle_points_,c,prediction_,rotation_clearance_)) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "STOP: predicted footprint collision");
       stop(true); return;
     }
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
+        "TRACK: distance=%.3f m heading_error=%.3f rad turning=%d v=%.3f w=%.3f front=%.3f m",
+        distance, e, static_cast<int>(turning_), c.v, c.w, front_);
     Twist cmd; cmd.linear.x=c.v; cmd.angular.z=c.w;
     cmd_pub_->publish(cmd); status(false);
   }
