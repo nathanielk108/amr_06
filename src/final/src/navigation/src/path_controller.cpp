@@ -40,6 +40,22 @@ bool newer_stamp(int64_t stamp, int64_t previous) {
   return stamp > 0 && stamp > previous;
 }
 
+// Preserve original slowdown and collision checks. Debounce only the
+// notification of an actual stop for obstruction, not ordinary slowdown.
+// Use local monotonic time on the isolated robot network.
+class BlockageDebounce {
+public:
+  bool update(bool blocked, Clock::time_point now, double delay_seconds) {
+    if (!blocked) { reset(); return false; }
+    if (!pending_) { pending_=true; since_=now; }
+    return std::chrono::duration<double>(now-since_).count() >= delay_seconds;
+  }
+  void reset() { pending_=false; }
+private:
+  bool pending_=false;
+  Clock::time_point since_{};
+};
+
 // Speed is governed by the remaining route, not each intermediate target.
 Command tracking(double remaining_distance, double error, double kv, double kp,
                  double max_v, double max_w, double enter, double exit,
@@ -67,18 +83,6 @@ bool swept_clear(const std::vector<Point>& points, Command c,
   }
   return true;
 }
-// Choose a turn direction using clearance along candidate headings. All
-// obstacle points are in the base frame, including the measured LiDAR yaw.
-double heading_clearance(const std::vector<Point>& points, double angle,
-                         double corridor, double cap) {
-  double clearance = cap;
-  const double c = std::cos(angle), s = std::sin(angle);
-  for (const auto& p : points) {
-    const double x = c*p.x+s*p.y, y = -s*p.x+c*p.y;
-    if (x > 0 && std::abs(y) <= corridor) clearance = std::min(clearance,x);
-  }
-  return clearance;
-}
 }  // namespace navigation_math
 
 class PathController : public rclcpp::Node {
@@ -96,9 +100,7 @@ public:
     turn_enter_ = declare_parameter("turn_enter_angle", 0.65);
     turn_exit_ = declare_parameter("turn_exit_angle", 0.35);
     prediction_ = declare_parameter("collision_prediction_seconds", 1.0);
-    explore_v_ = declare_parameter("exploration_velocity", 0.20);
-    explore_w_ = declare_parameter("exploration_turn_velocity", 0.65);
-    explore_release_ = declare_parameter("exploration_clear_distance", 0.60);
+    replan_delay_ = declare_parameter("replan_delay_seconds", 0.5);
     frame_ = declare_parameter<std::string>("global_frame", "map");
     base_frame_ = declare_parameter<std::string>("base_frame", "");
     // Explicit alternative to TF for the measured, rigid TTB06 LiDAR mount.
@@ -112,12 +114,11 @@ public:
       RCLCPP_WARN(get_logger(), "Fixed LiDAR transform enabled: base_link <- rplidar_link, yaw=+90 deg, offset=(-0.040, 0.000, 0.193) m; verify mount before motion");
     }
     for (double x : {kp_, kv_, max_v_, max_w_, margin_, stop_distance_, slow_distance_,
-                     corridor_, rotation_clearance_, turn_enter_, turn_exit_, prediction_, explore_v_, explore_w_, explore_release_}) {
+                     corridor_, rotation_clearance_, turn_enter_, turn_exit_, prediction_, replan_delay_}) {
       if (!std::isfinite(x)) throw std::invalid_argument("Nonfinite controller parameter");
     }
     if (!(turn_exit_ > 0 && turn_enter_ > turn_exit_ && turn_enter_ < 1.57 &&
-          prediction_ > 0 && explore_v_ > 0 && explore_w_ > 0 &&
-          explore_release_ > stop_distance_ && explore_release_ <= slow_distance_ &&
+          prediction_ > 0 && replan_delay_ >= 0 &&
           kp_ > 0 && kv_ > 0 && max_v_ > 0 && max_w_ > 0 && margin_ > 0 &&
           rotation_clearance_ > 0 && corridor_ > 0 && stop_distance_ > 0 && slow_distance_ > stop_distance_)) {
       throw std::invalid_argument("Invalid controller parameters");
@@ -141,18 +142,15 @@ public:
     path_sub_ = create_subscription<Path>("planned_path", rclcpp::QoS(1).reliable(),
         [this](Path::ConstSharedPtr m) { path_callback(*m); });
     timer_ = create_wall_timer(100ms, [this]() { control_loop(); });
-    RCLCPP_INFO(get_logger(), "Controller ready: source stamp ordering + 500 ms local receipt watchdogs; no cross-clock age checks");
+    RCLCPP_INFO(get_logger(), "Return-home controller ready: silent during EXPLORATION; source stamp ordering + 500 ms local receipt watchdogs; replan debounce %.2f s", replan_delay_);
   }
 
 private:
   double kp_, kv_, max_v_, max_w_, margin_, stop_distance_, slow_distance_, corridor_, rotation_clearance_;
-  double turn_enter_, turn_exit_, prediction_;
+  double turn_enter_, turn_exit_, prediction_, replan_delay_;
+  navigation_math::BlockageDebounce blockage_;
+  bool replan_requested_ = false;
   bool turning_ = false;
-  double explore_v_, explore_w_, explore_release_;
-  bool exploring_turn_ = false;
-  int explore_direction_ = 1;
-  int next_tie_direction_ = 1;
-  Clock::time_point explore_turn_start_{};
   bool fixed_lidar_transform_ = false;
   int64_t pose_stamp_ = 0, scan_stamp_ = 0;
   std::vector<navigation_math::Point> obstacle_points_;
@@ -178,12 +176,25 @@ private:
   rclcpp::Subscription<Path>::SharedPtr path_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
 
-  bool moving_state() const { return state_ == "EXPLORATION" || state_ == "RETURN_HOME"; }
+  bool moving_state() const { return state_ == "RETURN_HOME"; }
   void status(bool blocked) {
+    const bool request = blockage_.update(blocked, Clock::now(), replan_delay_);
+    if (request && !replan_requested_) {
+      RCLCPP_WARN(get_logger(), "REPLAN REQUEST: sustained obstruction; path_blocked=true; waiting for clear route or replacement path");
+    } else if (!request && replan_requested_) {
+      RCLCPP_INFO(get_logger(), "REPLAN REQUEST cleared");
+    }
+    replan_requested_ = request;
     Bool m; m.data = complete_; complete_pub_->publish(m);
-    m.data = blocked; blocked_pub_->publish(m);
+    m.data = request; blocked_pub_->publish(m);
   }
-  void stop(bool blocked = false) { cmd_pub_->publish(Twist{}); status(blocked); }
+  void stop(bool blocked = false) {
+    // Nathaniel owns motion during exploration. Even zero Twist messages
+    // would interfere with his controller, so do not publish them here.
+    if (state_ == "EXPLORATION") return;
+    // Never wait for the debounce before commanding a stop.
+    cmd_pub_->publish(Twist{}); status(blocked);
+  }
   void state_callback(const std::string &s) {
     state_received_ = true; last_state_ = Clock::now();
     if (s == state_) return;
@@ -191,10 +202,12 @@ private:
     // Preserve the planner's high-water stamp across state transitions.
     // The planner must issue a new route after observing the new state.
     active_ = complete_ = false;
-    index_ = 0; turning_ = false; exploring_turn_ = false; path_ = Path{}; suffix_length_.clear();
-    stop();
+    index_ = 0; turning_ = false; path_ = Path{}; suffix_length_.clear();
+    // Clear planner status at handoff without publishing a competing Twist.
+    if (state_ == "EXPLORATION") status(false);
+    else stop();
     RCLCPP_INFO(get_logger(), "Mission state: %s (%s)", s.c_str(),
-      s == "EXPLORATION" ? "reactive wandering" :
+      s == "EXPLORATION" ? "yielding velocity control to exploration node" :
       s == "RETURN_HOME" ? "waiting for a fresh return path" : "stationary");
   }
   void pose_callback(const PoseStamped &m) {
@@ -248,6 +261,8 @@ private:
       }
       if (same) return;
     }
+    // A genuinely different route clears the old request. The next control
+    // tick still checks current sensor validity and collision clearance.
     path_ = m; index_ = 0; turning_ = false; complete_ = false; active_ = !m.poses.empty();
     suffix_length_.assign(path_.poses.size(), 0.0);
     for (size_t i=path_.poses.size(); i>1; --i) {
@@ -356,57 +371,15 @@ private:
     last_scan_=received; scan_ok_=true;
     RCLCPP_INFO_ONCE(get_logger(), "Scan accepted (source order; local receipt watchdog)");
   }
-  void explore() {
-    // No global route is needed. Still require fresh pose for mapping, and
-    // a fresh scan. Never reverse into an unobserved area.
-    if (nearest_ <= rotation_clearance_) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-          "STOP: exploration footprint obstructed %.3f m", nearest_);
-      stop(true); return;
-    }
-    const double v = std::min(explore_v_,max_v_) *
-        std::clamp((front_-stop_distance_)/(slow_distance_-stop_distance_),0.0,1.0);
-    const navigation_math::Command straight{v,0.0};
-    const bool forward_clear = front_ > stop_distance_ &&
-        navigation_math::swept_clear(obstacle_points_,straight,prediction_,rotation_clearance_);
-    const auto now = Clock::now();
-    if (exploring_turn_ && forward_clear && front_ >= explore_release_ &&
-        now-explore_turn_start_ >= 600ms) {
-      exploring_turn_ = false;
-    }
-    // Turn before reaching the hard stop threshold: proportional slowdown
-    // alone could otherwise approach that threshold asymptotically.
-    const double turn_distance = 0.5*(stop_distance_+explore_release_);
-    if (!exploring_turn_ && (!forward_clear || front_ <= turn_distance)) {
-      constexpr double pi = 3.14159265358979323846;
-      const auto score = [this](int sign) {
-        return navigation_math::heading_clearance(obstacle_points_,sign*pi/4,corridor_,slow_distance_) +
-               navigation_math::heading_clearance(obstacle_points_,sign*pi/2,corridor_,slow_distance_);
-      };
-      const double left = score(1), right = score(-1);
-      if (std::abs(left-right) < 0.05) {
-        explore_direction_ = next_tie_direction_;
-        next_tie_direction_ *= -1;
-      } else explore_direction_ = left > right ? 1 : -1;
-      exploring_turn_ = true;
-      explore_turn_start_ = now;
-    }
-    navigation_math::Command c = exploring_turn_ ?
-        navigation_math::Command{0.0,explore_direction_*std::min(explore_w_,max_w_)} : straight;
-    if (!navigation_math::swept_clear(obstacle_points_,c,prediction_,rotation_clearance_)) {
-      stop(true); return;
-    }
-    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
-      "WANDER: %s front=%.3f m nearest=%.3f m v=%.3f w=%.3f",
-      exploring_turn_ ? "turning" : "forward", front_, nearest_, c.v,c.w);
-    Twist cmd; cmd.linear.x=c.v; cmd.angular.z=c.w;
-    cmd_pub_->publish(cmd); status(false);
-  }
   void control_loop() {
+    // Exploration is handled by a separate node. This return-home controller
+    // must remain silent, including when an exploration heartbeat expires.
+    // The exploration node must implement its own heartbeat/stop watchdog.
+    if (state_ == "EXPLORATION") return;
     if (!state_received_ || Clock::now()-last_state_>1000ms) {
       if (moving_state()) RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
           "STOP: mission heartbeat missing or older than 1 s");
-      active_=complete_=false; turning_=false; exploring_turn_=false; stop(); return;
+      active_=complete_=false; turning_=false; stop(); return;
     }
     if (!moving_state() || (state_ == "RETURN_HOME" && !active_)) {
       if (state_ == "RETURN_HOME" && !complete_) RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
@@ -422,7 +395,6 @@ private:
           scan_ok_ ? std::chrono::duration<double>(current-last_scan_).count() : -1.0);
       stop(); return;
     }
-    if (state_ == "EXPLORATION") { explore(); return; }
     while (index_ < path_.poses.size()) {
       const auto &g=path_.poses[index_].pose.position;
       if (std::hypot(g.x-x_,g.y-y_)>=margin_) break;
