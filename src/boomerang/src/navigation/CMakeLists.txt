@@ -41,6 +41,9 @@ ament_target_dependencies(mission_fsm
   std_srvs
 )
 
+add_executable(exploration_node src/exploration_node.cpp)
+ament_target_dependencies(exploration_node rclcpp geometry_msgs nav_msgs sensor_msgs std_msgs)
+
 add_executable(velocity_gate src/velocity_gate.cpp)
 ament_target_dependencies(velocity_gate rclcpp geometry_msgs std_msgs sensor_msgs)
 
@@ -49,6 +52,7 @@ install(TARGETS
   path_controller
   mission_fsm
   velocity_gate
+  exploration_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
