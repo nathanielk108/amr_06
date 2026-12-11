@@ -24,17 +24,6 @@ struct Pt { double x, y; };
 class ExplorationNode : public rclcpp::Node {
 public:
   ExplorationNode() : Node("exploration_node") {
-    declare_parameter("max_v", 0.15);
-    declare_parameter("max_w", 0.6);
-    declare_parameter("forward_only", true);
-    declare_parameter("forward_min", 0.0);
-    declare_parameter("cone_half_angle_deg", 80.0);
-    max_v_ = get_parameter("max_v").as_double();
-    max_w_ = get_parameter("max_w").as_double();
-    forward_only_ = get_parameter("forward_only").as_bool();
-    forward_min_ = get_parameter("forward_min").as_double();
-    cone_half_angle_ = get_parameter("cone_half_angle_deg").as_double() * M_PI / 180.0;
-
     auto latched = rclcpp::QoS(1).reliable().transient_local();
     cmd_pub_ = create_publisher<Twist>("exploration_cmd_vel", 10);
     path_pub_ = create_publisher<nav_msgs::msg::Path>("planned_path", rclcpp::QoS(1).reliable());
@@ -50,11 +39,7 @@ public:
           has_pose_ = true;
         });
     home_sub_ = create_subscription<PoseStamped>("home_pose", latched,
-        [this](PoseStamped::ConstSharedPtr m) {
-          home_ = {m->pose.position.x, m->pose.position.y};
-          const auto &q = m->pose.orientation;
-          home_yaw_ = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-        });
+        [this](PoseStamped::ConstSharedPtr m) { home_ = {m->pose.position.x, m->pose.position.y}; });
     scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>("scan", rclcpp::SensorDataQoS(),
         [this](sensor_msgs::msg::LaserScan::ConstSharedPtr m) { scan_ = *m; });
     state_sub_ = create_subscription<std_msgs::msg::String>("mission_state", latched,
@@ -67,11 +52,8 @@ public:
 
 private:
 // params
-  double max_v_ = 0.15;   // overridden by parameter max_v
-  double max_w_ = 0.6;    // overridden by parameter max_w
-  bool forward_only_ = true;
-  double forward_min_ = 0.0;
-  double cone_half_angle_ = 80.0 * M_PI / 180.0;
+  static constexpr double max_v_ = 0.20;
+  static constexpr double max_w_ = 1.0;
   static constexpr double kv_ = 0.5;
   static constexpr double kp_ = 1.5; 
   static constexpr double clearance_ = 0.35;
@@ -113,17 +95,6 @@ private:
     for (const auto &b : blacklist_)
       if (std::hypot(b.x - p.x, b.y - p.y) < blacklist_radius_) return true;
     return false;
-  }
-
-  // True if p lies ahead of home (along home's heading) and inside the forward cone.
-  bool inForwardZone(Pt p) const {
-    if (!forward_only_) return true;
-    double dx = p.x - home_.x, dy = p.y - home_.y;
-    double f = dx * std::cos(home_yaw_) + dy * std::sin(home_yaw_);   // distance ahead of home
-    double l = -dx * std::sin(home_yaw_) + dy * std::cos(home_yaw_);  // sideways offset
-    if (f < forward_min_) return false;
-    if (std::hypot(dx, dy) < 0.5) return true;  // angle is meaningless right next to home
-    return std::atan2(std::fabs(l), f) <= cone_half_angle_;
   }
 
   double distTo(Pt p) const { return std::hypot(p.x - x_, p.y - y_); }
@@ -174,8 +145,7 @@ private:
 
       bool done;
       if (has_goal) done = (cx == gx && cy == gy);
-      else done = cost[cur] * res() > 0.3 && isFrontier(cx, cy) && !blacklisted(toWorld(cur)) &&
-                       inForwardZone(toWorld(cur));
+      else done = cost[cur] * res() > 0.3 && isFrontier(cx, cy) && !blacklisted(toWorld(cur));
       if (done) {
         path.clear();
         for (int c = cur; c != -1; c = parent[c]) path.push_back(toWorld(c));
@@ -370,7 +340,6 @@ private:
   std::string state_ = "IDLE";
   double x_ = 0.0, y_ = 0.0, yaw_ = 0.0;
   Pt home_{0.0, 0.0}, target_{0.0, 0.0};
-  double home_yaw_ = 0.0;
   std::vector<Pt> waypoints_, route_, blacklist_;
   bool has_map_ = false, has_pose_ = false, has_target_ = false;
   bool have_route_ = false, path_blocked_ = false;
